@@ -68,18 +68,34 @@ export function readPending() {
   }
 }
 
+/** Archive an existing pending marker instead of silently overwriting it
+ * (old kind/report stay inspectable; a console note is emitted so CLI users
+ * see the replacement happen). */
+function supersedePendingMarker() {
+  const path = pendingMarkerPath()
+  if (!existsSync(path)) return
+  const old = readPending()
+  const backup = join(guardDir(), `pending-incident.superseded-${Date.now()}.json`)
+  try {
+    renameSync(path, backup)
+    console.warn(`已存在待处理事故(${old?.kind ?? 'unknown'} @ ${old?.time ?? '?'}), 已归档到 ${backup} 后被新标记替换`)
+  } catch { /* cannot archive — overwrite as before */ }
+}
+
 export function writePending(kind, report) {
   mkdirSync(guardDir(), { recursive: true })
+  supersedePendingMarker()
   const marker = { kind, time: new Date().toISOString(), report }
   writeFileSync(pendingMarkerPath(), `${JSON.stringify(marker, null, 2)}\n`, 'utf8')
   return marker
 }
 
 /** Write a pending "plugin quarantined" notice so the next session clearly
- * shows which plugin was pulled out, that rollback could not fix it, and how to
- * restore it. */
+ * shows which plugin was pulled out, that rollback could not fix it, and how
+ * to restore it. */
 export function writeQuarantineMarker(pluginId, pluginName) {
   mkdirSync(guardDir(), { recursive: true })
+  supersedePendingMarker()
   const marker = { kind: 'quarantine', time: new Date().toISOString(), pluginId, pluginName }
   writeFileSync(pendingMarkerPath(), `${JSON.stringify(marker, null, 2)}\n`, 'utf8')
   return marker
@@ -88,8 +104,14 @@ export function writeQuarantineMarker(pluginId, pluginName) {
 export function resolveIncidentMarker() {
   if (!existsSync(pendingMarkerPath())) return { result: '没有待处理的事故' }
   const inc = readPending()
-  const resolved = join(guardDir(), `resolved-incident-${Date.now()}.json`)
+  // One time source for the file name AND the recorded time, so the name,
+  // the on-disk LWT and the content can never disagree again.
+  const resolvedAt = new Date().toISOString()
+  const resolved = join(guardDir(), `resolved-incident-${Date.parse(resolvedAt)}.json`)
   renameSync(pendingMarkerPath(), resolved)
+  try {
+    writeFileSync(resolved, `${JSON.stringify({ ...(inc ?? {}), resolvedAt }, null, 2)}\n`, 'utf8')
+  } catch { /* best effort */ }
   return { result: '事故已标记为已处理', report: inc?.report ?? resolved }
 }
 
@@ -106,7 +128,7 @@ export function incidentSectionText() {
       '【需要留意 · 插件已被隔离(disabled)】',
       `插件 ${name} (id: ${id}) 与当前 DSH 不兼容：回滚无法解决，guard 已自动禁用它并正常启动。`,
       `处理方式: ①升级该插件到与当前 DSH 兼容的版本后再恢复; ②或确认不需要它(保持禁用)。`,
-      `恢复命令: dsh-guard quarantine --undo ${id}`,
+      `恢复命令: dsh-guard quarantine --plugin ${id} --undo`,
       '若已处理完毕，调用 incident_resolved 工具清除本提示。',
     ].join('\n')
   }
@@ -206,16 +228,24 @@ export async function buildIncidentReport(kind, { port = resolveGuardPort(), noM
     lines.push('')
   }
 
-  lines.push('## 快照')
-  for (const s of listSnapshots('web').slice(0, 6)) {
-    lines.push(`- ${s.stamp} [${s.tag}] ${s.reason}`)
+  lines.push('## 快照(每 profile 最近 6 份)')
+  for (const profile of listProfiles()) {
+    const snaps = listSnapshots(profile).slice(0, 6)
+    if (snaps.length === 0) {
+      lines.push(`- ${profile}: (无)`, '')
+      continue
+    }
+    lines.push(`### ${profile}`)
+    for (const s of snaps) {
+      lines.push(`- ${s.stamp} [${s.tag}] ${s.reason}`)
+    }
+    lines.push('')
   }
-  lines.push('')
 
   // DSH 版本变化检测：profile 回滚无法撤销 DSH 根目录(node_modules)的更新，
   // 若启动失败由 DSH 更新引起，明确提示用户恢复之前的 DSH 版本。
   const curHarness = harnessVersion()
-  const goodDir = resolveSnapshotDir('web', { good: true })
+  const goodDir = listProfiles().map((p) => resolveSnapshotDir(p, { good: true })).find(Boolean)
   let snapHarness = ''
   if (goodDir) {
     try {

@@ -124,7 +124,7 @@ export function createGuardTools() {
 
     defineTool({
       name: 'dsh_snapshot',
-      description: '对某个(或所有) profile 的安装状态做一次快照备份(备份 package.json、锁文件、pnpm-workspace.yaml、cordis.patch.yml 四个文件)，之后可用 dsh_rollback 还原到该快照。\nSnapshot the install state (package.json, lockfile, pnpm-workspace.yaml, cordis.patch.yml) of one profile or every profile, so a later dsh_rollback can restore it.',
+      description: '对某个(或所有) profile 的安装状态做一次快照备份(备份 package.json、锁文件、pnpm-workspace.yaml、cordis.yml、cordis.patch.yml 五个文件)，之后可用 dsh_rollback 还原到该快照。\nSnapshot the install state (package.json, lockfile, pnpm-workspace.yaml, cordis.yml, cordis.patch.yml) of one profile or every profile, so a later dsh_rollback can restore it.',
       parameters: {
         profile: { type: 'string', description: 'profile 名称；不填则对所有 profile 备份。/ Profile name; omit to snapshot every profile.' },
         tag: { type: 'string', description: '记录到清单里的可选标签(如 manual/安装前/回退前)。/ Optional label recorded in the snapshot manifest.' },
@@ -192,7 +192,16 @@ export function createGuardTools() {
           case 'rollback': {
             const good = args.snapshotId === undefined && args.good !== false
             const dir = resolveSnapshotDir(profile, { id: args.snapshotId ?? '', good })
-            if (!dir) return { result: `profile ${profile} 没有可用快照 / no snapshot available`, detail: '请先运行 dsh_snapshot 备份 / run dsh_snapshot first' }
+            if (!dir) {
+              const snaps = listSnapshots(profile)
+              if (snaps.length === 0) {
+                return { result: `profile ${profile} 没有可用快照 / no snapshot available`, detail: '请先运行 dsh_snapshot 备份 / run dsh_snapshot first' }
+              }
+              if (good) {
+                return { result: `profile ${profile} 没有"良好"快照 / no "good" snapshot available`, detail: `现有 ${snaps.length} 份快照均为 pre-boot/pre-rollback 标签(回滚它们会恢复坏状态), 已拒绝执行 / all snapshots are tagged pre-boot/pre-rollback (restoring them would restore the broken state); refusing to roll back` }
+              }
+              return { result: `profile ${profile} 没有匹配 snapshotId=${args.snapshotId} 的快照 / no matching snapshot`, detail: '用 action=list 查看可用快照 / list snapshots to see valid ids' }
+            }
             const { pnpm, removedLinks } = restoreSnapshot(profile, dir, { skipInstall: args.skipInstall === true })
             let detail = pnpm === null
               ? '文件已还原(pnpm install 已跳过) / files restored (pnpm skipped)'

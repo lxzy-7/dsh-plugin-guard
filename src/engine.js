@@ -44,7 +44,11 @@ export function harnessVersion() {
 export function readGuardConfig() {
   let cfg = null
   try {
-    cfg = JSON.parse(readFileSync(guardConfigPath(), 'utf8'))
+    // Strip a UTF-8 BOM: PowerShell 5.1's Set-Content -Encoding UTF8 writes
+    // one and JSON.parse chokes on it (same tolerance as readManifest below).
+    let raw = readFileSync(guardConfigPath(), 'utf8')
+    if (raw.charCodeAt(0) === 0xfeff) raw = raw.slice(1)
+    cfg = JSON.parse(raw)
   } catch { /* fallthrough */ }
   const out = { keepSnapshots: DEFAULT_KEEP_SNAPSHOTS, port: DEFAULT_PORT }
   if (cfg && typeof cfg === 'object') {
@@ -151,10 +155,14 @@ export function diagnoseCulprit(profile) {
 export function quarantinePlugin(profile, id) {
   const dir = profileDir(profile)
   const patchPath = join(dir, 'cordis.patch.yml')
-  const block = `- id: ${id}\n  disabled: true\n`
+  // Serialize the id as a proper YAML scalar (js-yaml picks the plain or
+  // quoted form), so ids with special characters (#, ", ...) cannot corrupt
+  // the patch file or silently retarget another entry.
+  const idYaml = yaml.dump(id, { lineWidth: -1 }).trim()
+  const block = `- id: ${idYaml}\n  disabled: true\n`
   let text = ''
   try { text = readFileSync(patchPath, 'utf8') } catch { text = '' }
-  if (!new RegExp(`- id: ${escapeRegex(id)}\\s*\\n\\s*disabled:\\s*true`).test(text)) {
+  if (!new RegExp(`- id: ${escapeRegex(idYaml)}\\s*\\n\\s*disabled:\\s*true`).test(text)) {
     const sep = text.endsWith('\n') ? '' : '\n'
     writeFileSync(patchPath, text + sep + block, 'utf8')
   }
@@ -169,22 +177,27 @@ export function quarantinePlugin(profile, id) {
 }
 
 /** Remove the `disabled: true` override for a plugin and drop it from
- * guard/quarantine.json. */
+ * guard/quarantine.json. `changed` reports whether anything was actually
+ * removed, so callers can tell "restored" from "nothing was quarantined". */
 export function unquarantinePlugin(profile, id) {
   const dir = profileDir(profile)
   const patchPath = join(dir, 'cordis.patch.yml')
   let text = ''
   try { text = readFileSync(patchPath, 'utf8') } catch { text = '' }
-  const re = new RegExp(`- id: ${escapeRegex(id)}\\s*\\n\\s*disabled:\\s*true\\s*\\n?`)
+  const idYaml = yaml.dump(id, { lineWidth: -1 }).trim()
+  const re = new RegExp(`- id: ${escapeRegex(idYaml)}\\s*\\n\\s*disabled:\\s*true\\s*\\n?`)
   const next = text.replace(re, '')
-  if (next !== text) writeFileSync(patchPath, next, 'utf8')
+  const patchChanged = next !== text
+  if (patchChanged) writeFileSync(patchPath, next, 'utf8')
   const qPath = join(guardDir(), 'quarantine.json')
+  let listChanged = false
   try {
     const list = JSON.parse(readFileSync(qPath, 'utf8'))
     const kept = Array.isArray(list) ? list.filter((e) => e && e.id !== id) : []
+    listChanged = Array.isArray(list) && kept.length !== list.length
     writeFileSync(qPath, `${JSON.stringify(kept, null, 2)}\n`, 'utf8')
   } catch { /* ignore */ }
-  return { ok: true, id }
+  return { ok: true, id, changed: patchChanged || listChanged }
 }
 
 /** Every recorded quarantine [{ id, time }]. */
@@ -212,11 +225,14 @@ function writeGuardConfig(cfg) {
   writeFileSync(guardConfigPath(), `${JSON.stringify(cfg, null, 2)}\n`, 'utf8')
 }
 
-/** Persist the retention cap (clamped to [MIN, MAX]). Returns the stored value. */
+/** Persist the retention cap (clamped to [MIN, MAX]). Returns the stored
+ * value. Finite input is clamped (0 -> MIN); only non-numeric input falls
+ * back to the default. */
 export function setKeepSnapshots(n) {
+  const raw = Number(n)
   const num = Math.max(
     MIN_KEEP_SNAPSHOTS,
-    Math.min(MAX_KEEP_SNAPSHOTS, Math.floor(Number(n) || DEFAULT_KEEP_SNAPSHOTS)),
+    Math.min(MAX_KEEP_SNAPSHOTS, Math.floor(Number.isFinite(raw) ? raw : DEFAULT_KEEP_SNAPSHOTS)),
   )
   writeGuardConfig({ ...readGuardConfig(), keepSnapshots: num })
   return num
@@ -245,6 +261,24 @@ function isWin() {
   return process.platform === 'win32'
 }
 
+/** Resolve the absolute path of `pnpm` currently visible on PATH (where.exe /
+ * which), so snapshot manifests record a real path (the documented contract)
+ * and rollback stage-1 hits even if PATH later changes. Returns null when the
+ * bare-name probe passed but the path cannot be resolved (falls back to the
+ * bare name, which the PATH probe re-validates at rollback time). */
+function resolvePnpmOnPath() {
+  try {
+    const out = isWin()
+      ? spawnSync('where.exe', ['pnpm'], { encoding: 'utf8' })
+      : spawnSync('which', ['pnpm'], { encoding: 'utf8' })
+    if (out.status === 0) {
+      const first = (out.stdout ?? '').split(/\r?\n/).map((l) => l.trim()).find(Boolean)
+      if (first && existsSync(first)) return first
+    }
+  } catch { /* unresolvable */ }
+  return null
+}
+
 /** Resolve a usable pnpm launcher. Explicit env override wins; PATH is tried
  * next; finally the harness-local .bin. Returns null when nothing exists. */
 export function resolvePnpmCommand() {
@@ -261,7 +295,7 @@ export function resolvePnpmCommand() {
       const probe = isWin()
         ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'pnpm --version'], { encoding: 'utf8' })
         : spawnSync('pnpm', ['--version'], { encoding: 'utf8' })
-      if (probe.status === 0) return candidate
+      if (probe.status === 0) return resolvePnpmOnPath() ?? candidate
       continue
     }
     if (existsSync(candidate)) return candidate
@@ -336,15 +370,22 @@ function writeManifest(dir, profile, tag, reason, files, pnpm) {
 /**
  * Snapshot one profile. Returns { profile, stamp } or { profile, skipped: true }.
  * The dedup check compares against the newest existing snapshot unless
- * `force` pins this state deliberately.
+ * `force` pins this state deliberately. A same-millisecond stamp collision
+ * disambiguates with a numeric suffix instead of overwriting an existing
+ * snapshot directory.
  */
 export function snapshotProfile(profile, { tag = '', reason = '', force = false } = {}) {
   const dir = profileDir(profile)
   if (!existsSync(join(dir, 'package.json'))) {
     return { profile, error: `profile "${profile}" has no package.json` }
   }
-  const newStamp = stamp()
-  const snapDir = join(rollbacksRoot(profile), newStamp)
+  let newStamp = stamp()
+  let snapDir = join(rollbacksRoot(profile), newStamp)
+  let suffix = 1
+  while (existsSync(snapDir)) {
+    newStamp = `${stamp()}-${suffix++}`
+    snapDir = join(rollbacksRoot(profile), newStamp)
+  }
   mkdirSync(snapDir, { recursive: true })
 
   const saved = []
@@ -410,6 +451,7 @@ export function pruneGuardArtifacts(keep = DEFAULT_KEEP_LOGS) {
     { dir: guardLogsDir(), re: /^server-.*\.err\.log$/ },
     { dir: guardLogsDir(), re: /^incident-.*\.md$/ },
     { dir: guardDir(), re: /^resolved-incident-.*\.json$/ },
+    { dir: guardDir(), re: /^pending-incident\.superseded-.*\.json$/ },
   ]
   let removed = 0
   for (const { dir, re } of groups) {
@@ -445,6 +487,9 @@ export function listSnapshots(profile) {
 /**
  * Resolve one snapshot directory. `good` = newest not tagged pre-boot or
  * pre-rollback; otherwise the newest snapshot (or exact/prefixed `id`).
+ * With `good`, returns null when NO good snapshot exists — it never falls
+ * through to a pre-boot/pre-rollback snapshot (restoring the broken state
+ * itself would guarantee the same failure again).
  */
 export function resolveSnapshotDir(profile, { id = '', good = false } = {}) {
   const root = rollbacksRoot(profile)
@@ -463,6 +508,7 @@ export function resolveSnapshotDir(profile, { id = '', good = false } = {}) {
       const tag = manifest?.tag ?? ''
       if (tag !== 'pre-boot' && tag !== 'pre-rollback') return join(root, e.name)
     }
+    return null
   }
   return join(root, dirs[0].name)
 }
@@ -470,20 +516,32 @@ export function resolveSnapshotDir(profile, { id = '', good = false } = {}) {
 /**
  * Restore one snapshot for one profile. Always snapshots the current state
  * first (tag pre-rollback), so every rollback is itself reversible.
+ * Integrity gate: before anything is touched, every file the manifest claims
+ * was saved must exist on disk — a partially corrupted snapshot aborts with
+ * an error instead of deleting live files it cannot restore.
  */
 export function restoreSnapshot(profile, snapshotDir, { skipInstall = false } = {}) {
+  const manifest = readManifest(snapshotDir)
+  const expected = manifest && Array.isArray(manifest.files) ? new Set(manifest.files) : null
+  if (expected === null) {
+    throw new Error(`snapshot manifest unreadable or missing "files" field, refusing to roll back (nothing was changed): ${snapshotDir}`)
+  }
+  for (const f of SNAPSHOT_FILES) {
+    if (expected.has(f) && !existsSync(join(snapshotDir, f))) {
+      throw new Error(`snapshot incomplete: "${f}" listed in manifest.files but missing on disk, refusing to roll back (live files untouched): ${snapshotDir}`)
+    }
+  }
   snapshotProfile(profile, { tag: 'pre-rollback', reason: `rollback to ${snapshotDir}` })
   const dir = profileDir(profile)
   for (const f of SNAPSHOT_FILES) {
     const src = join(snapshotDir, f)
     const dst = join(dir, f)
     if (existsSync(src)) copyFileSync(src, dst)
-    else if (existsSync(dst)) rmSync(dst, { force: true })
+    else if (!expected.has(f) && existsSync(dst)) rmSync(dst, { force: true })
   }
   let pnpm = null
   if (!skipInstall) {
-    const manifest = readManifest(snapshotDir)
-    const command = manifest?.pnpm && existsSync(manifest.pnpm) ? manifest.pnpm : null
+    const command = manifest.pnpm && existsSync(manifest.pnpm) ? manifest.pnpm : null
     pnpm = runPnpm(['install', '--frozen-lockfile'], dir, command)
   }
   // pnpm install --frozen-lockfile / pnpm prune both report "Already up to
