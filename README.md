@@ -78,7 +78,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File node_modules\dsh-plugin-guar
 
 ```
 snapshot  [--profile X] [--tag T] [--reason R] [--force]
-list      [--profile X]
+list      [--profile X] [--tag T]
 rollback  [--profile X] [--id I | --good] [--skip-install]
                                                 # default: --good, and runs pnpm install
 keep      [N]                     # show or set the per-profile cap (min 2)
@@ -86,7 +86,13 @@ health    [--port N]
 incident  [--kind K] [--no-marker]
 resolve
 profiles
+quarantine --diagnose              # identify the culprit plugin from boot logs
+quarantine --plugin <id>           # quarantine (disable) one insert:-row plugin
+quarantine --plugin <id> --undo    # restore it
+quarantine --list                  # list quarantined plugins
 ```
+
+Note: manual `quarantine` also writes a `pending-incident.json` marker (kind `quarantine`) so the next session's agent notices recent quarantine activity; `--undo` clears it while it is still the pending marker.
 
 ### Configuration
 
@@ -118,6 +124,7 @@ $DSH_HOME/guard/config.json               guard settings (keepSnapshots, port)
 - Every rollback first writes a `pre-rollback` snapshot, so **rollback itself is reversible**.
 - "Last good" = the newest snapshot not tagged `pre-boot`/`pre-rollback`. **If no such snapshot exists, `rollback --good` refuses with a clear error (non-zero exit) and changes nothing** — it never silently falls back to the newest `pre-boot`/`pre-rollback` snapshot, which would restore the broken state itself.
 - **Integrity gate:** before anything is touched, every file the snapshot's manifest lists must exist on disk. A partially corrupted snapshot aborts the rollback with an error instead of deleting live files it cannot restore.
+- **Quarantine reconciliation:** after restoring the files, `guard/quarantine.json` is reconciled with the restored patch files — an entry is dropped when its `disabled: true` override no longer exists in any profile (rollback to a pre-quarantine snapshot), and re-added (marked `reconciled: true`) when an override is restored. `quarantine --list` therefore never reports a plugin as quarantined while no patch file disables it.
 
 ### Platform support
 
@@ -239,7 +246,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File node_modules\dsh-plugin-guar
 
 ```
 snapshot  [--profile X] [--tag T] [--reason R] [--force]
-list      [--profile X]
+list      [--profile X] [--tag T]
 rollback  [--profile X] [--id I | --good] [--skip-install]
                                                 # 缺省: --good, 且执行 pnpm install
 keep      [N]                     # 查看或设置保留快照数(最少 2)
@@ -247,7 +254,13 @@ health    [--port N]
 incident  [--kind K] [--no-marker]
 resolve
 profiles
+quarantine --diagnose              # 从启动日志识别问题插件
+quarantine --plugin <id>           # 隔离(禁用)一个 insert: 行插件
+quarantine --plugin <id> --undo    # 恢复
+quarantine --list                  # 列出已隔离插件
 ```
+
+注：手动 `quarantine` 还会写一个 `pending-incident.json` 标记(kind `quarantine`)，让下个会话的 agent 注意到最近的隔离动作；`--undo` 在该标记仍是待处理项时会清除它。
 
 ### 配置
 
@@ -279,6 +292,7 @@ $DSH_HOME/guard/config.json              备份设置(keepSnapshots, port)
 - 每次回退前自动先存一份 `pre-rollback` 快照：**回退本身可逆**。
 - "最后良好" = 最新的非 `pre-boot`/`pre-rollback` 标签快照。**若不存在这样的快照，`rollback --good` 会明确报错(非零退出码)且不做任何改动**——绝不静默回退到最新的 `pre-boot`/`pre-rollback` 快照（那会把坏状态本身恢复回来）。
 - **完整性门控：** 回退动手之前，快照 manifest 声明的每个文件必须真实存在于磁盘；部分损坏的快照会带错误中止回退，而不是删掉它无法还原的活文件。
+- **隔离记录对账：** 文件还原后，`guard/quarantine.json` 会与还原后的补丁文件对账——某插件的 `disabled: true` 覆盖在所有 profile 里都不存在时（回退到隔离前快照），对应记录被移除；覆盖被恢复时重新补回（标记 `reconciled: true`）。因此 `quarantine --list` 永远不会在补丁实际未禁用某插件时仍报告它被隔离。
 
 ### 平台支持
 

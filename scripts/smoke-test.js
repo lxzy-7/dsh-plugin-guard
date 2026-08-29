@@ -141,6 +141,51 @@ function runCli(...args) {
   check('REG MIN-3: second undo exits non-zero', r5.code === 1, `code=${r5.code}`)
 }
 
+// REG R2-1 (R2 double-blind): list --tag filters instead of silently ignoring
+// the flag (USAGE advertises --tag for list).
+{
+  const r1 = runCli('list', '--profile', 'web', '--tag', 'no-such-tag')
+  check('REG R2-1: list --tag with no match reports the filter', r1.code === 0
+    && r1.out.includes('no-such-tag') && !r1.out.includes('[smoke]'),
+    r1.out.trim().split('\n').slice(-1)[0])
+  const r2 = runCli('list', '--profile', 'web', '--tag', 'smoke')
+  check('REG R2-1: list --tag matches the tagged snapshots only', r2.code === 0
+    && r2.out.includes('[smoke]') && !r2.out.includes('[good-reg]'))
+  const r3 = runCli('list', '--profile', 'web')
+  check('REG R2-1: plain list still shows all tags', r3.code === 0
+    && r3.out.includes('[smoke]') && r3.out.includes('[good-reg]'))
+}
+
+// REG R2-2 (R2 double-blind): rollback reconciles quarantine.json with the
+// patch files — stale entries dropped, restored overrides re-added.
+{
+  const qPath = join(tmp, '.dsh-home', 'guard', 'quarantine.json')
+  const readQ = () => { try { return JSON.parse(readFileSync(qPath, 'utf8')) } catch { return [] } }
+  const stampOf = (r) => (r.out.match(/->\s*([0-9]{8}-[0-9]{6}-[0-9]{3})/) || [])[1]
+  const s0 = stampOf(runCli('snapshot', '--profile', 'web', '--tag', 'r2pre', '--force'))
+  runCli('quarantine', '--profile', 'web', '--plugin', 'smoke-plugin')
+  check('REG R2-2: quarantine recorded', readQ().some((e) => e.id === 'smoke-plugin'))
+  const rb1 = runCli('rollback', '--profile', 'web', '--id', s0, '--skip-install')
+  check('REG R2-2: rollback to pre-quarantine snapshot exits 0', rb1.code === 0, `code=${rb1.code} err=${rb1.err.trim()}`)
+  check('REG R2-2: stale quarantine entry dropped after rollback', readQ().length === 0, JSON.stringify(readQ()))
+  check('REG R2-2: override removed from patch after rollback',
+    !readFileSync(join(web, 'cordis.patch.yml'), 'utf8').includes('disabled: true'))
+  runCli('quarantine', '--profile', 'web', '--plugin', 'smoke-plugin')
+  const s1 = stampOf(runCli('snapshot', '--profile', 'web', '--tag', 'r2post', '--force'))
+  runCli('quarantine', '--profile', 'web', '--plugin', 'smoke-plugin', '--undo')
+  check('REG R2-2: entry gone after undo', readQ().length === 0)
+  const rb2 = runCli('rollback', '--profile', 'web', '--id', s1, '--skip-install')
+  check('REG R2-2: rollback to quarantined snapshot exits 0', rb2.code === 0, `code=${rb2.code} err=${rb2.err.trim()}`)
+  const after = readQ()
+  check('REG R2-2: entry re-added (reconciled) when override returns',
+    after.length === 1 && after[0].id === 'smoke-plugin' && after[0].reconciled === true, JSON.stringify(after))
+  check('REG R2-2: override restored in patch after rollback',
+    readFileSync(join(web, 'cordis.patch.yml'), 'utf8').includes('disabled: true'))
+  runCli('quarantine', '--profile', 'web', '--plugin', 'smoke-plugin', '--undo')
+  check('REG R2-2: cleanup restores fixture state', readQ().length === 0
+    && !readFileSync(join(web, 'cordis.patch.yml'), 'utf8').includes('disabled: true'))
+}
+
 // REG MAJ-1 (CLI success path): rollback to an explicit good snapshot still
 // works end-to-end.
 {
@@ -152,6 +197,9 @@ function runCli(...args) {
 // overwriting it.
 {
   rmSync(pendingMarkerPath(), { force: true })
+  for (const f of (existsSync(guardDir()) ? readDirSafe(guardDir()) : [])) {
+    if (f.startsWith('pending-incident.superseded-') && f.endsWith('.json')) rmSync(join(guardDir(), f), { force: true })
+  }
   writePending('first-kind', 'r1')
   writePending('second-kind', 'r2')
   const superseded = (existsSync(guardDir()) ? readDirSafe(guardDir()) : [])

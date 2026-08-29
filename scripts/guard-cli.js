@@ -47,7 +47,7 @@ function parseArgs(argv) {
 const USAGE = `dsh-guard: DeepSeek Harness 安装/回滚安全网
   命令(可用 --profile / --tag / --reason / --force / --id / --good / --skip-install / --kind / --port 等参数):
   snapshot [--profile X] [--tag T] [--reason R] [--force]   手动快照
-  list     [--profile X]                                     列出快照
+  list     [--profile X] [--tag T]                           列出快照(可按标签过滤)
   rollback [--profile X] [--id I | --good] [--skip-install]  回滚到指定/最近良好快照
                                                              (缺省 = --good, 且执行 pnpm install)
   keep     [N]                                               查看或设置保留快照数(最少 2)
@@ -91,8 +91,11 @@ async function main() {
       const profiles = opts.profile ? [opts.profile] : listProfiles()
       for (const p of profiles) {
         console.log(`profile '${p}' 的快照:`)
-        const snaps = listSnapshots(p)
-        if (snaps.length === 0) console.log('  (无)')
+        const all = listSnapshots(p)
+        const snaps = opts.tag ? all.filter((s) => s.tag === opts.tag) : all
+        if (snaps.length === 0) {
+          console.log(opts.tag ? `  (无标签为 "${opts.tag}" 的快照)` : '  (无)')
+        }
         for (const s of snaps) {
           console.log(`  ${s.stamp}  [${s.tag}]  ${s.time}`)
           if (s.reason) console.log(`      原因: ${s.reason}`)
@@ -120,7 +123,7 @@ async function main() {
         }
         console.log(`回滚 ${p} -> 快照 ${dir.split(/[\\/]/).at(-1)}`)
         try {
-          const { pnpm, removedLinks } = restoreSnapshot(p, dir, { skipInstall: opts.skipInstall === true })
+          const { pnpm, removedLinks, quarantine } = restoreSnapshot(p, dir, { skipInstall: opts.skipInstall === true })
           if (pnpm !== null && !pnpm.ok) {
             console.error(`pnpm 失败(退出码 ${pnpm.status}): ${pnpm.output}`)
             console.error('配置文件已还原; 待 pnpm/网络可用后请手动运行 pnpm install --frozen-lockfile。')
@@ -129,6 +132,14 @@ async function main() {
             console.log('回滚完成。重启 dsh web 使 bundle 插件的改动生效。')
             if (removedLinks && removedLinks.length > 0) {
               console.log(`已清理残留的 bundle 链接: ${removedLinks.join(', ')}`)
+            }
+            if (quarantine) {
+              if (quarantine.dropped.length > 0) {
+                console.log(`隔离记录已同步移除: ${quarantine.dropped.join(', ')} (快照中无对应禁用标记)`)
+              }
+              if (quarantine.readded.length > 0) {
+                console.log(`隔离记录已同步补回: ${quarantine.readded.join(', ')} (快照中含禁用标记)`)
+              }
             }
           }
         } catch (error) {

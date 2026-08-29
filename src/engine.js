@@ -208,6 +208,44 @@ export function readQuarantines() {
   } catch { return [] }
 }
 
+/** Plugin ids carrying a `disabled: true` override in this profile's cordis.patch.yml. */
+export function disabledOverrideIds(profile) {
+  try {
+    const y = yaml.load(readFileSync(join(profileDir(profile), 'cordis.patch.yml'), 'utf8'))
+    if (!Array.isArray(y)) return []
+    return y.filter((e) => e && typeof e.id === 'string' && e.disabled === true).map((e) => e.id)
+  } catch { return [] }
+}
+
+/**
+ * Reconcile guard/quarantine.json with reality after a rollback: an entry is
+ * dropped when its `disabled: true` override no longer exists in ANY profile's
+ * cordis.patch.yml (rolling back to a pre-quarantine snapshot), and re-added
+ * (with reconciled: true) when an override is back (rolling back to a snapshot
+ * taken while the plugin was quarantined). Returns { dropped: [id], readded: [id] }.
+ */
+export function reconcileQuarantineState() {
+  const qPath = join(guardDir(), 'quarantine.json')
+  let list = []
+  try {
+    const parsed = JSON.parse(readFileSync(qPath, 'utf8'))
+    if (Array.isArray(parsed)) list = parsed
+  } catch { /* missing or unreadable: rebuild from the patch files */ }
+  const present = new Set()
+  for (const p of listProfiles()) for (const id of disabledOverrideIds(p)) present.add(id)
+  const kept = list.filter((e) => e && typeof e.id === 'string' && present.has(e.id))
+  const keptIds = new Set(kept.map((e) => e.id))
+  const now = new Date().toISOString()
+  const readded = [...present].filter((id) => !keptIds.has(id)).map((id) => ({ id, time: now, reconciled: true }))
+  const dropped = list.filter((e) => e && typeof e.id === 'string' && !present.has(e.id)).map((e) => e.id)
+  if (list.length === 0 && present.size === 0) return { dropped, readded: readded.map((e) => e.id) }
+  if (kept.length !== list.length || readded.length > 0) {
+    mkdirSync(dirname(qPath), { recursive: true })
+    writeFileSync(qPath, `${JSON.stringify([...kept, ...readded], null, 2)}\n`, 'utf8')
+  }
+  return { dropped, readded: readded.map((e) => e.id) }
+}
+
 /** Effective per-profile snapshot retention cap. */
 export function resolveKeepSnapshots() {
   return readGuardConfig().keepSnapshots
@@ -548,7 +586,8 @@ export function restoreSnapshot(profile, snapshotDir, { skipInstall = false } = 
   // date" and never remove a stale link: bundle entry whose target lives
   // outside node_modules, so clean those symlinks directly.
   const removedLinks = cleanupStaleBundleLinks(profile)
-  return { restored: SNAPSHOT_FILES, pnpm, removedLinks }
+  const quarantine = reconcileQuarantineState()
+  return { restored: SNAPSHOT_FILES, pnpm, removedLinks, quarantine }
 }
 
 /** Names that must keep a node_modules link for this profile: every `link:`
