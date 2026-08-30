@@ -528,6 +528,10 @@ export function listSnapshots(profile) {
  * With `good`, returns null when NO good snapshot exists — it never falls
  * through to a pre-boot/pre-rollback snapshot (restoring the broken state
  * itself would guarantee the same failure again).
+ * Directories without a readable manifest (partial snapshots left by a
+ * crashed run) are never selected by the newest/good paths; pass `id` to
+ * target one explicitly (the integrity gate then rejects it with a precise
+ * error instead of a confusing "newest is broken" failure).
  */
 export function resolveSnapshotDir(profile, { id = '', good = false } = {}) {
   const root = rollbacksRoot(profile)
@@ -543,12 +547,14 @@ export function resolveSnapshotDir(profile, { id = '', good = false } = {}) {
   if (good) {
     for (const e of dirs) {
       const manifest = readManifest(join(root, e.name))
-      const tag = manifest?.tag ?? ''
+      if (!manifest) continue
+      const tag = manifest.tag ?? ''
       if (tag !== 'pre-boot' && tag !== 'pre-rollback') return join(root, e.name)
     }
     return null
   }
-  return join(root, dirs[0].name)
+  const usable = dirs.find((e) => readManifest(join(root, e.name)))
+  return usable ? join(root, usable.name) : null
 }
 
 /**

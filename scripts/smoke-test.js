@@ -254,13 +254,27 @@ function runCli(...args) {
   check('REG MIN-6: collision yields a fresh directory', Boolean(r.stamp) && r.stamp !== `${base}-${p(d.getMilliseconds(), 3)}`)
   check('REG MIN-6: pre-created colliding directories survive',
     existsSync(join(rollbacksWeb, `${base}-${p(d.getMilliseconds(), 3)}`)))
+  // REG MIN-6 (R2): the empty baits above can sort ABOVE the real newest
+  // snapshot (e.g. bait "-579" > created "-578-1"), so newest/good resolution
+  // must never hand back a directory without a manifest (ghost from a
+  // crashed snapshot run in production would otherwise shadow real snapshots).
+  const goodDir = resolveSnapshotDir('web', { good: true })
+  check('REG MIN-6: "good" resolution skips manifest-less dirs',
+    goodDir === null || existsSync(join(goodDir, 'manifest.json')), goodDir ?? '(null)')
+  const newestDir = resolveSnapshotDir('web', {})
+  check('REG MIN-6: newest resolution skips manifest-less dirs',
+    newestDir === null || existsSync(join(newestDir, 'manifest.json')), newestDir ?? '(null)')
 }
 
 // REG MIN-19: when pnpm is found on PATH, the manifest records an absolute
 // path (the documented contract), not the bare name.
 {
   const snaps = listSnapshots('web')
-  const m = JSON.parse(readFileSync(join(rollbacksWeb, snaps[0].stamp, 'manifest.json'), 'utf8'))
+  // listSnapshots intentionally shows every on-disk directory (including the
+  // empty MIN-6 collision baits, which can sort above the newest real
+  // snapshot); read the manifest of the first listed snapshot that has one.
+  const target = snaps.find((s) => existsSync(join(rollbacksWeb, s.stamp, 'manifest.json'))) ?? snaps[0]
+  const m = JSON.parse(readFileSync(join(rollbacksWeb, target.stamp, 'manifest.json'), 'utf8'))
   if (typeof m.pnpm === 'string' && m.pnpm !== 'pnpm') {
     check('REG MIN-19: manifest.pnpm is an absolute path', m.pnpm.includes(':') || m.pnpm.startsWith('/'), m.pnpm)
   } else {
